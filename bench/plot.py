@@ -412,7 +412,7 @@ def chart_scaling(results, theme, base=None):
     ax.annotate("linear", (results.cores, results.cores), xytext=(-4, 4), textcoords="offset points",
                 fontsize=8, color=theme["muted"], ha="right", va="bottom")
 
-    entries = [("multiplyBlockedParallel (your pool)", theme["blocked"])]
+    entries = [("multiplyBlockedParallel", theme["blocked"])]
     lines = [(ours, serial, theme["blocked"])]
     if openblas and openblas_1:
         entries.append(("OpenBLAS", theme["openblas"]))
@@ -568,7 +568,7 @@ def chart_headline(results, theme, base=None):
     ax.set_ylim(-0.7, len(rows) - 0.3)
     ax.spines["left"].set_visible(False)
     ax.set_xlabel("GFLOP/s (log scale)")
-    entries = [("Naive", theme["naive"]), ("Blocked, yours", theme["blocked"])]
+    entries = [("Naive", theme["naive"]), ("Blocked", theme["blocked"])]
     if any(key == "openblas" for _, key, _, _ in rows):
         entries.append(("OpenBLAS reference", theme["openblas"]))
     if olds:
