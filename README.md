@@ -229,51 +229,48 @@ boundary.
 
 ## v4: register blocking (in progress)
 
-`multiplyBlock` is now written with AVX-512 intrinsics. It keeps a 6 x 32 block of C in 24 `zmm`
-registers for a whole k block: loaded once, updated by 24 FMAs for each k, and stored once.
+Three limits of a Zen 5 core decide what a full-speed kernel has to look like:
 
-```
-v3:  for i, for k:
-         for j, 8 at a time:   C[i][j] += A[i][k] * B[k][j]        C is loaded and stored for every FMA
+- **Two 512-bit FMAs per cycle, each taking 4 cycles.** Keeping both FMA units busy takes 8 FMAs
+  in flight that do not wait on each other, so at least 8 accumulators.
+- **Two 512-bit loads per cycle.** At 2 FMAs per cycle, that allows at most 1 load per FMA.
+- **One 512-bit store per cycle.** That allows at most 1 store per 2 FMAs.
 
-v4:  for i, 6 at a time:   for j, 32 at a time:
-         load the 6 x 32 block of C into 24 registers
-         for k:   every register += its row's A[i][k] * its 8 columns of B[k]
-         store the 24 registers
-```
+v3 does 2 loads and 1 store per FMA, which holds it to 1 FMA per cycle at best: 16 FLOP/cycle.
+v4 has to get under both ratios, and the further under, the more slack the core has.
 
-**Result\*.** On matrices made of whole register blocks, 28.5 to 29.9 FLOP/cycle on one thread,
-3.8 to 4.0x v3's kernel from n = 288 up, and 864 GFLOP/s on 8 workers. One thread, tile 192:
+`multiplyBlock` is now written with AVX-512 intrinsics. It keeps a 6 x 32 block of C in a 6 x 4
+block of `zmm` registers for a whole k block: loaded once, updated by 24 FMAs for each k, and
+stored once. That takes 31 of the 32 `zmm` registers (24 for C, 6 for A and 1 for B), so the
+compiled k loop never touches the stack.
 
-| n | v3, FLOP/cycle | v4\*, FLOP/cycle | OpenBLAS, FLOP/cycle | v4\* against OpenBLAS, by time |
-|---|---:|---:|---:|---:|
-| 96 | 8.90 | 29.51 | 30.02 | 0.99x |
-| 192 | 10.45 | 29.37 | 21.66 | 1.33x |
-| 480 | 7.71 | 29.91 | 24.36 | 1.21x |
-| 960 | 7.63 | 29.85 | 24.99 | 1.17x |
-| 2016 | 7.48 | 29.11 | 25.75 | 1.09x |
-| 4032 | 7.50 | 28.50 | 26.22 | 1.06x |
+![v3 and v4 doing the same 96 vector FMAs on a 6 x 32 block of C: v3 loads and stores a vector of C around every FMA, while v4 loads the block into 24 registers before the k loop, updates them for every k, and stores them once after it](docs/v4/same_block.gif)
 
-The lead over OpenBLAS is smaller by time than by FLOP/cycle (1.09x against 1.13x at n = 2016),
-because the counters read a clock about 3% lower during v4's runs: 4.79 against 4.92 GHz.
+**Result\*.** On matrices made of whole register blocks, 28.5 to 29.9 FLOP/cycle on one thread
+from n = 96 to 4032, 3.8 to 4.0x v3's kernel from n = 288 up, and 864 GFLOP/s on 8 workers. At
+n = 2016 and tile 192 that is 29.1 FLOP/cycle against v3's 7.48 and OpenBLAS's 25.8. The lead
+over OpenBLAS is 1.13x by FLOP/cycle and 1.09x by time, because the counters read a clock about
+3% lower during v4's runs: 4.79 against 4.92 GHz.
 
 **Why.**
 
-- **C stays out of memory.** v3 did two loads and a store for every vector FMA. One pass of v4's k
-  loop does 24 FMAs with 10 loads and no store: 6 values of A, one per row of the block, and 4
-  vectors of B, one per 8 columns.
-- **Fewer instructions.** That pass is 38 instructions for 192 multiply-adds, 0.20 each, against
+- **Under both limits.** One pass of the k loop does its 24 FMAs with 10 loads and no store: 6
+  values of A, one per row of the block, and 4 vectors of B, one per 8 columns. That is 0.42
+  loads per FMA against v3's 2. A bigger block lowers the ratio: r rows by c vectors needs r + c
+  loads for r x c FMAs, and 2 x 4, the smallest with 8 accumulators, would need 0.75 per FMA.
+- **Enough FMAs in flight.** Each of the 24 registers of C is its own accumulator, three times
+  the 8 needed.
+- **Fewer instructions.** One pass is 38 instructions for 192 multiply-adds, 0.20 each, against
   v3's 1.33 at tile 48 and 0.90 at tile 192.
-- **Enough FMAs in flight.** The core can start 2 FMAs per cycle and each takes 4 cycles, so it
-  needs at least 8 that do not wait on each other. The 24 registers are 24 separate chains.
-- **It just fits.** 24 registers of C, 6 of A and 1 of B make 31 of the 32 `zmm` registers. The
-  compiled k loop never touches the stack.
 
 <details>
-<summary><b>The k loop, from <code>objdump</code></b></summary>
+<summary><b>Check it in the compiled k loop, from <code>objdump</code></b>: 10 loads, 24 FMAs, no store</summary>
 
-One pass, for one k. `zmm0` is the vector of B, `zmm1` to `zmm6` are the 6 values of A, and the
-other 24 registers are the block of C:
+
+One pass, for one k, is the 38 instructions counted above: 10 loads, 24 FMAs and 4 of loop
+control. Every FMA has three registers as operands, so C is never read from or written to memory
+here, and nothing goes to the stack. `zmm0` is the vector of B, `zmm1` to `zmm6` are the 6 values
+of A, and the other 24 registers are the block of C:
 
 ```
 vmovupd      zmm0,[rcx]              # B[k], columns j to j+7
